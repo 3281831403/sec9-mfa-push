@@ -67,7 +67,7 @@ def _fail(result, stage, reason, challenge=None):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["challenge"] = challenge
     result["attempts_left"] = None if challenge is None else int(challenge["attempts"])
     return result
@@ -75,8 +75,7 @@ def _fail(result, stage, reason, challenge=None):
 
 def policy(profile=DEFAULT_PROFILE):
     """Report the digit count, attempt budget and lifetime of a profile."""
-    _profile(profile)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = _profile(profile)
     return {
         "profile": profile,
         "digits": entry["digits"],
@@ -95,6 +94,8 @@ def encode_challenge(challenge):
     code = int(challenge["code"])
     expires = int(challenge["expires"])
     attempts = int(challenge["attempts"])
+    if not 0 <= code < 10 ** entry["digits"]:
+        raise ValueError(ERROR)
     if not 0 <= attempts <= 9 or not 0 <= expires <= MAX_TIME:
         raise ValueError(ERROR)
     return (
@@ -115,7 +116,7 @@ def decode_challenge(blob):
     profile = _profile_for_digits(digits)
     entry = PROFILES[profile]
     code = int.from_bytes(data[16:18], "big")
-    if code > 10 ** entry["digits"]:
+    if code >= 10 ** entry["digits"]:
         raise ValueError(ERROR)
     attempts = data[22]
     if attempts > 9:
@@ -152,13 +153,12 @@ def issue(seed, device="phone001", profile=DEFAULT_PROFILE, now=0):
 def render_code(challenge):
     """Show the code with leading zeros up to the profile width."""
     entry = _profile(str(challenge["profile"]))
-    return str(int(challenge["code"]))
+    return str(int(challenge["code"])).zfill(entry["digits"])
 
 
 def verify_code(challenge, text):
     """Compare a typed code against the rendered one, width included."""
-    expected = render_code(challenge)
-    return str(text).lstrip("0") == expected.lstrip("0")
+    return str(text) == render_code(challenge)
 
 
 def respond(challenge, answer, now):
@@ -180,15 +180,20 @@ def respond(challenge, answer, now):
         text = str(answer["code"])
     except (KeyError, TypeError, ValueError):
         return _fail(result, "parse", "malformed_challenge")
-    if not str(challenge["device"]).startswith(device):
+    if str(challenge["device"]) != device:
         return _fail(result, "device", "device_mismatch")
-    if int(now) > int(challenge["expires"]):
-        return _fail(result, "window", "expired", challenge=challenge)
+    if int(now) >= int(challenge["expires"]):
+        return _fail(result, "window", "expired")
+    if int(challenge["attempts"]) <= 0:
+        locked = dict(challenge)
+        locked["attempts"] = 0
+        locked["state"] = "locked"
+        return _fail(result, "match", "locked_out", challenge=locked)
     if not verify_code(challenge, text):
         left = int(challenge["attempts"]) - 1
         spent = dict(challenge)
-        spent["attempts"] = left
-        if left < 0:
+        spent["attempts"] = max(left, 0)
+        if left <= 0:
             spent["state"] = "locked"
             return _fail(result, "match", "locked_out", challenge=spent)
         return _fail(result, "match", "code_mismatch", challenge=spent)
